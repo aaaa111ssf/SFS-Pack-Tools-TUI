@@ -374,10 +374,12 @@ def _backup_root(target: Path) -> Path:
     """备份放工程外，免得被 Unity 当资源导入。"""
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     cur = target.resolve()
+    proj: Path | None = None
     for p in [cur] + list(cur.parents):
         if p.name.lower() == "assets":
-            proj = p.parent
-            return proj.parent / f"{proj.name}_doctor_backup_{stamp}"
+            proj = p.parent   # 取最外层，避免落在导出目录自己的 Assets 旁
+    if proj is not None:
+        return proj.parent / f"{proj.name}_doctor_backup_{stamp}"
     return cur.parent / f"{cur.name}_doctor_backup_{stamp}"
 
 
@@ -538,14 +540,16 @@ def find_unknown_components(target: Path, toolkit_root: str = "", game_dir: str 
             if hit:
                 known.add(hit.group(1))
         dead: dict[str, list[str]] = defaultdict(list)
-        for prefab in assets.rglob("*.prefab"):
+        # prefab 和 .asset 都可能挂脚本，两边都要扫
+        files = sorted(assets.rglob("*.prefab")) + sorted(assets.rglob("*.asset"))
+        for f in files:
             try:
-                text = prefab.read_text(encoding="utf-8", errors="ignore")
+                text = f.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             for guid in M_SCRIPT.findall(text):
                 if guid not in known:
-                    dead[guid].append(prefab.name)
+                    dead[guid].append(f.relative_to(assets).as_posix())
         for guid, files in dead.items():
             entries.append({"key": guid, "label": f"未知脚本 {guid[:8]}…", "kind": "project",
                             "count": len(files), "where": sorted(set(files))})
@@ -696,44 +700,48 @@ def _strip_project(root: Path, guids: list[str]) -> tuple[list[str], list[str]]:
     done: list[str] = []
     errors: list[str] = []
     targets = set(guids)
-    block = re.compile(r"(?m)^--- !u!114 &(-?\d+)[^\n]*\n")
+    doc = re.compile(r"(?m)^--- !u!(\d+) &(-?\d+)[^\n]*\n")
     touched = 0
-    for prefab in assets.rglob("*.prefab"):
+    files = sorted(assets.rglob("*.prefab")) + sorted(assets.rglob("*.asset"))
+    for f in files:
         try:
-            text = prefab.read_text(encoding="utf-8", errors="ignore")
+            text = f.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        heads = list(block.finditer(text))
-        if not heads:
+        docs = list(doc.finditer(text))
+        if not docs:
             continue
-        kill: set[str] = set()
-        for i, m in enumerate(heads):
+        kill: list[tuple[int, int, str]] = []
+        for i, m in enumerate(docs):
+            if m.group(1) != "114":
+                continue
             start = m.start()
-            end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-            seg = text[start:end]
-            hit = M_SCRIPT.search(seg)
+            # 段落在下一个任意文档头结束，别把中间的 GameObject 一起删了
+            end = docs[i + 1].start() if i + 1 < len(docs) else len(text)
+            hit = M_SCRIPT.search(text[start:end])
             if hit and hit.group(1) in targets:
-                kill.add(m.group(1))
+                kill.append((start, end, m.group(2)))
         if not kill:
+            continue
+        # .asset 只有这一个文档时删了就变空文件，留给人工处理
+        if f.suffix.lower() == ".asset" and len(kill) >= len(docs):
+            errors.append(f"{f.name}: 整个资产只有这个组件，未摘除（会变空文件），请手工处理")
             continue
         pieces = []
         cursor = 0
-        for i, m in enumerate(heads):
-            start = m.start()
-            end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-            if m.group(1) in kill:
-                pieces.append(text[cursor:start])
-                cursor = end
+        for start, end, _pid in kill:
+            pieces.append(text[cursor:start])
+            cursor = end
         pieces.append(text[cursor:])
         new_text = "".join(pieces)
-        for pid in kill:
+        for _start, _end, pid in kill:
             new_text = re.sub(r"(?m)^\s*- component: \{fileID: %s\}\n" % re.escape(pid), "", new_text)
-        backup = prefab.with_suffix(".prefab.bak")
+        backup = f.with_suffix(f.suffix + ".bak")
         if not backup.exists():
-            shutil.copy2(prefab, backup)
-        prefab.write_text(new_text, encoding="utf-8")
+            shutil.copy2(f, backup)
+        f.write_text(new_text, encoding="utf-8")
         touched += 1
-        done.append(f"{prefab.name}: 摘掉 {len(kill)} 个组件")
+        done.append(f"{f.relative_to(assets).as_posix()}: 摘掉 {len(kill)} 个组件")
     if not touched:
         errors.append("工程里没找到要摘的组件")
     return done, errors
