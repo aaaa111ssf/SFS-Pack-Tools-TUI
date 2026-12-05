@@ -325,6 +325,54 @@ def read_assembly_name(path) -> str:
     return name
 
 
+def assembly_type_names_blob(blob: bytes) -> set[str]:
+    """读程序集里所有类型全名（命名空间.类名），只读不改。"""
+    _info, _rows, streams = _assembly_row(blob)
+    if "#~" not in streams or "#Strings" not in streams:
+        raise AssemblyRenameError("缺少类型表或字符串堆")
+    tables_off = streams["#~"][0]
+    strings_off = streams["#Strings"][0]
+    heap = blob[tables_off + 6]
+    valid = struct.unpack_from("<Q", blob, tables_off + 8)[0]
+    p = tables_off + 24
+    rows: dict[int, int] = {}
+    for i in range(64):
+        if (valid >> i) & 1:
+            rows[i] = _u32(blob, p)
+            p += 4
+    str_sz = 4 if heap & 0x01 else 2
+    guid_sz = 4 if heap & 0x02 else 2
+    blob_sz = 4 if heap & 0x04 else 2
+
+    def idx(tid):
+        return 4 if rows.get(tid, 0) >= 0x10000 else 2
+
+    def heap_str(off):
+        start = strings_off + off
+        end = blob.index(b"\0", start)
+        return blob[start:end].decode("utf-8", "replace")
+
+    names: set[str] = set()
+    cursor = p
+    for tid in sorted(rows):
+        size = _row_size(tid, str_sz, guid_sz, blob_sz, idx, rows)
+        if tid == 0x02:
+            for r in range(rows[tid]):
+                o = cursor + r * size
+                ni = _u32(blob, o + 4) if str_sz == 4 else _u16(blob, o + 4)
+                nsi = _u32(blob, o + 4 + str_sz) if str_sz == 4 else _u16(blob, o + 4 + str_sz)
+                ns = heap_str(nsi)
+                name = heap_str(ni)
+                names.add(f"{ns}.{name}" if ns else name)
+        cursor += size * rows[tid]
+    return names
+
+
+def assembly_type_names(path) -> set[str]:
+    """读一个 dll 文件的类全名。"""
+    return assembly_type_names_blob(Path(path).read_bytes())
+
+
 def canonical_assembly_name(mod_name: str) -> str:
     """由模组名推出**确定性**的 12 字符内部名（等长，可原地改写）。"""
     digest = zlib.crc32(str(mod_name).encode("utf-8")) & 0xFFFF

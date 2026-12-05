@@ -702,6 +702,28 @@ def _dot_safe_zip(path: Path) -> Path:
     return Path(str(path) + ".zip")
 
 
+def unity_assets_project_root(path: Path) -> Path | None:
+    """路径在 Unity 工程的 Assets 里就返回工程根，否则返回 None。"""
+    parts = path.resolve().parts
+    for i, part in enumerate(parts):
+        if part == "Assets" and i > 0:
+            return Path(*parts[:i])
+    return None
+
+
+def safe_zip_path(output_dir: Path, requested_zip: Path | None) -> Path:
+    """导出目录在 Assets 内时，默认 ZIP 改放工程外，免得被 Unity 当资源导入。"""
+    fallback = _dot_safe_zip(output_dir)
+    if requested_zip is not None:
+        return requested_zip
+    root = unity_assets_project_root(output_dir)
+    if root is None:
+        return fallback
+    out = root.parent / f"{root.name}_导出包" / fallback.name
+    log(f"[*] 导出目录在 Unity 工程内 ZIP 改存到工程外 {out}")
+    return out
+
+
 def resolve_output_paths(
     input_path: Path, requested_output: Path, requested_zip: Path | None, overwrite: bool,
 ) -> tuple[Path, Path, bool]:
@@ -755,9 +777,15 @@ def export_prefabs(args: argparse.Namespace) -> None:
 
     requested_output = Path(args.output_dir).expanduser().resolve()
     requested_zip = Path(args.zip).expanduser().resolve() if args.zip else None
-    validate_output_location(input_path, requested_output, requested_zip or _dot_safe_zip(requested_output))
+    # 用户没指定 ZIP 时，按导出目录位置决定落点：在 Assets 内就放工程外
+    effective_zip = safe_zip_path(requested_output, requested_zip)
+    validate_output_location(input_path, requested_output, effective_zip)
     output_dir, zip_path, _cleared = resolve_output_paths(
-        input_path, requested_output, requested_zip, bool(getattr(args, "overwrite", False)))
+        input_path, requested_output, effective_zip,
+        bool(getattr(args, "overwrite", False)))
+    # safe_zip_path 基于请求目录算的，编号后目录变了要跟着重算文件名
+    if not args.zip and output_dir != requested_output:
+        zip_path = safe_zip_path(output_dir, None)
 
     executable = resolve_asset_ripper(
         args.asset_ripper,

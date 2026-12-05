@@ -239,8 +239,8 @@ def cmd_doctor(args) -> int:
     if not target.exists():
         log(f"[体检] 路径不存在: {target}")
         return 1
-    rep = doctor.inspect_pack(target, args.toolkit or "") if target.is_file() \
-        else doctor.inspect_project(target)
+    rep = doctor.inspect_pack(target, args.toolkit or "", getattr(args, "game_dir", "") or "") if target.is_file() \
+        else doctor.inspect_project(target, args.toolkit or "")
     if not rep.get("ok"):
         for it in rep["issues"]:
             log(f"[体检] [!] {it['title']}")
@@ -271,7 +271,7 @@ def cmd_fix(args) -> int:
     if not args.yes:
         log("[修复] 这一步会改文件（改前自动备份），确认请加 --yes")
         return 1
-    done, skipped = doctor.fix_safe(target)
+    done, skipped = doctor.fix_safe(target, getattr(args, "toolkit", "") or "")
     for line in done:
         log(f"[修复] {line}")
     for line in skipped:
@@ -288,7 +288,8 @@ def cmd_strip_scripts(args) -> int:
         return 1
     classes = [c.strip() for c in (args.classes or "").split(",") if c.strip()]
     if not classes:
-        items = doctor.find_unknown_components(target, args.toolkit or "")
+        items = doctor.find_unknown_components(target, args.toolkit or "",
+                                               getattr(args, "game_dir", "") or "")
         if not items:
             log("[摘除] 没检出可摘的组件（Toolkit 里没有的类自动列出；游戏独缺的请用 --classes 手填）")
             return 0
@@ -526,10 +527,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("doctor", help="体检：包或工程，只报告不改动")
     s.add_argument("path")
     s.add_argument("--toolkit", default="", help="Toolkit 目录（用于核对缺失的脚本类）")
+    s.add_argument("--game-dir", default="", help="游戏安装目录（确认类是否由原版 DLL 提供）")
     s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("fix", help="安全修复（会先备份），只修不会损坏数据的项")
     s.add_argument("path")
+    s.add_argument("--toolkit", default="", help="Toolkit 目录（用于旧脚本 GUID 重定向）")
     s.add_argument("--yes", action="store_true", help="确认执行")
     s.set_defaults(func=cmd_fix)
 
@@ -537,6 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("path")
     s.add_argument("--classes", help="逗号分隔的类名；不给则只列清单")
     s.add_argument("--toolkit", default="", help="Toolkit 目录（用于自动检出）")
+    s.add_argument("--game-dir", default="", help="游戏安装目录（确认类是否由原版 DLL 提供）")
     s.add_argument("--yes", action="store_true", help="确认执行")
     s.set_defaults(func=cmd_strip_scripts)
     return p

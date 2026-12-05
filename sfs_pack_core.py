@@ -43,6 +43,11 @@ TYPE_DECL_RE = re.compile(
 
 PRE_BUILD_KEYS = ("WindowsBuild", "AndroidBuild", "MacBuild", "IOS_Build")
 
+# 老版本脚本 GUID 对应的类名，导出时直接指到当前 Toolkit 的同名脚本
+LEGACY_SCRIPT_GUIDS = {
+    "6e0bbbc4b950ebf3eadd1da4682c9180": "ShadowTexture",
+}
+
 # 反编译出来的作者自定义脚本统一放这个子目录，跟 Toolkit 自带的 Scripts 分开
 MOD_CODE_DIRNAME = "ModCode"
 MONO_META_TEMPLATE = (
@@ -1204,6 +1209,16 @@ def decompile_assembly(dll: Path, out_dir: Path, log) -> Path | None:
         tail = (proc.stderr or proc.stdout or b"").decode("utf-8", "ignore")[:200]
         log(f"[自定义] [!] 反编译没有产出 {tail}")
         return None
+    # 反编译产物可能落在 Assets 里被 Unity 编译，先转成 C# 9 兼容写法
+    fixed = 0
+    for cs in out_dir.rglob("*.cs"):
+        text = cs.read_text(encoding="utf-8", errors="ignore")
+        new = _cs_block_namespace(text)
+        if new != text:
+            cs.write_text(new, encoding="utf-8")
+            fixed += 1
+    if fixed:
+        log(f"[自定义] 反编译源码已转换 {fixed} 个文件级 namespace（Unity C# 9 兼容）")
     return out_dir
 
 
@@ -1216,7 +1231,17 @@ def _guid_of_meta(meta_path) -> str:
     return m.group(1).lower() if m else ""
 
 
-def _copy_tree(src: Path, dst: Path) -> int:
+def _cs_block_namespace(text: str) -> str:
+    """把 file-scoped namespace 改成大括号写法，Unity 的 C# 9 才编译得过。"""
+    m = re.search(r"^[ \t]*namespace\s+([\w.]+)\s*;[ \t]*\r?\n", text, re.M)
+    if not m:
+        return text
+    head = text[:m.start()] + f"namespace {m.group(1)}\n{{\n"
+    tail = text[m.end():].rstrip() + "\n}\n"
+    return head + tail
+
+
+def _copy_tree(src: Path, dst: Path, fix_namespace: bool = False) -> int:
     """递归拷贝目录(仅文件)到 dst，返回拷贝文件数。"""
     n = 0
     dst.mkdir(parents=True, exist_ok=True)
@@ -1224,7 +1249,10 @@ def _copy_tree(src: Path, dst: Path) -> int:
         if p.is_file():
             d = dst / p.relative_to(src)
             d.parent.mkdir(parents=True, exist_ok=True)
-            d.write_bytes(p.read_bytes())
+            if fix_namespace and p.suffix == ".cs":
+                d.write_text(_cs_block_namespace(p.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
+            else:
+                d.write_bytes(p.read_bytes())
             n += 1
     return n
 
@@ -1716,8 +1744,9 @@ def restore_custom_scripts(
         if src is not None:
             result["decompiled"] = str(src)
             ref = base / "ModCode_Reference"
-            copied = _copy_tree(src, ref)
-            log(f"[自定义] 反编译源码另存为工程外 {ref.name}/ ({copied} 文件) 供阅读 / 改后重编译")
+            copied = _copy_tree(src, ref, fix_namespace=True)
+            log(f"[自定义] 反编译源码另存为 {ref.name}/ ({copied} 文件) 供阅读 / 改后重编译"
+                f"已把 file-scoped namespace 转成 Unity C# 9 兼容写法")
         return result
 
     # 情形2（兜底 = 方案 A）：dll 没能识别成插件，退回反编译源码接回工程。
@@ -1769,7 +1798,7 @@ def restore_custom_scripts(
             guid = uuid.uuid4().hex
         dest = target_root / cs.relative_to(src)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(cs.read_bytes())
+        dest.write_text(_cs_block_namespace(cs.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
         Path(str(dest) + ".meta").write_text(
             MONO_META_TEMPLATE.format(guid=guid), encoding="utf-8"
         )
@@ -2015,6 +2044,19 @@ def align_scripts_to_toolkit(
         if tk_guid and stub_guid != tk_guid:
             stub_to_toolkit[stub_guid] = tk_guid
             remapped_classes.add(class_name)
+
+    # 4.5) 老脚本 GUID 兜底：结构对齐拿不到类名时，按已知旧 GUID 直接指到 Toolkit 现脚本。
+    #      只在该类确实存在于这份 Toolkit 时才改，避免把别家工程引用改错。
+    for old_guid, class_name in LEGACY_SCRIPT_GUIDS.items():
+        tk_guid = imported_toolkit_guid.get(class_name)
+        if not tk_guid:
+            continue
+        if any(g.lower() == old_guid for g in guid_to_class):
+            continue   # 已被结构对齐认出来了，用它的结果，别覆盖
+        stub_to_toolkit[old_guid] = tk_guid
+        remapped_classes.add(class_name)
+        log(f"[免挂] 老 GUID {old_guid[:8]}... 兜底重定向到 {class_name}")
+
     log(f"[免挂] 已建立脚本 GUID 重写映射 {len(stub_to_toolkit)} 条")
 
     # 5) 重写 .prefab / .asset 的 m_Script（ScriptableObject 上的引用同样会挂）
@@ -2146,6 +2188,13 @@ def write_unresolved_report(out_path: Path, unresolved_guids: dict[str, dict[str
         "- 先确认上表的类名是**原版类**还是**mod 自定义类**；",
         "- 原版类 → 换 Toolkit 版本；",
         "- 自定义类 → 确认 `Assets/Plugins` 里有对应的 dll 且文件名与 `m_AssemblyName` 一致。",
+        "",
+        "## 脚本从哪来",
+        "",
+        "- 导出时优先复用 Toolkit 里同名脚本的 GUID；已知的旧版脚本 GUID 会自动重定向。",
+        "- 反编译源码只供阅读和二次开发，不会自动挂到 prefab/asset 上。",
+        "- 参考源码的真实落点看导出日志里的 `反编译源码另存为 ...` 一行。",
+        "- 若落点仍在 `Assets` 内，Unity 会编译这些源码；它们与同名 dll 重复定义时要删掉该目录。",
         "",
     ]
     p.write_text("\n".join(lines), encoding="utf-8")

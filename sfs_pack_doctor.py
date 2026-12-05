@@ -16,10 +16,12 @@ fix 只做两种不会损坏数据的操作，且动手前先备份：
 from __future__ import annotations
 
 import base64
+import datetime
 import json
+import os
 import re
 import shutil
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import sfs_pack_core as core
@@ -27,6 +29,11 @@ import sfs_pack_core as core
 META_GUID = re.compile(r"^guid:[ ]*([0-9a-f]{32})", re.M)
 M_SCRIPT = re.compile(r"m_Script:[ ]*\{fileID:[ ]*11500000,[ ]*guid:[ ]*([0-9a-f]{32})")
 GUID_ANY = re.compile(r"guid:[ ]*([0-9a-f]{32})")
+# 源码里的 [Required] 字段，用来替代写死的必填清单
+REQUIRED_FIELD = re.compile(
+    r"^\s*\[[^\]]*\bRequired(?:Attribute)?\b[^\]]*\]\s*(?:\[[^\]]*\]\s*)*"
+    r"(?:public|private|protected|internal)\s+[\w<>\[\],.\s]+?\s+(\w+)\s*[;=]",
+    re.M)
 
 # Unity 内置资源（Default-Material / 内置贴图等）不属于工程资产，别当悬空
 BUILTIN_GUIDS = {
@@ -37,11 +44,16 @@ BUILTIN_GUIDS = {
 # 插件包按平台分目录放同名 dll，这是正常的，不算冲突
 VARIANT_DIRS = {"noeditor", "noemitandnoeditor", "editor", "x86_64", "x86", "arm64"}
 
-# 类名 -> 必须指向真实对象的字段（空白就是空引用隐患）
+# 没给 Toolkit 时的兜底规则；给了 Toolkit 就按源码里的 [Required] 来
 REQUIRED_REFS = {
     "ParachuteModule": ["parachute"],
-    "EngineModule": ["heatHitbox"],
-    "BoosterModule": ["heatHitbox"],
+    "EngineModule": ["heatHolder", "heatHitbox"],
+    "BoosterModule": ["heatHolder", "heatHitbox"],
+}
+
+# 见过的老脚本 GUID -> 新脚本类，命中就说明导出时没重定向
+LEGACY_SCRIPT_GUIDS = {
+    "6e0bbbc4b950ebf3eadd1da4682c9180": "ShadowTexture",
 }
 
 
@@ -49,6 +61,54 @@ def _issue(code: str, level: str, title: str, detail: list[str] | None = None) -
     """拼一条问题记录。"""
     items = detail or []
     return {"code": code, "level": level, "title": title, "count": len(items), "detail": items}
+
+
+def _find_game_managed(game_dir: str = "") -> list[Path]:
+    """找游戏的 Managed 目录，供类型核对用。"""
+    bases: list[Path] = []
+    for value in (game_dir, os.environ.get("SFS_GAME_DIR", "")):
+        if value:
+            bases.append(Path(value))
+    for drive in ("C", "D", "E", "F", "G", "H"):
+        bases.append(Path(f"{drive}:/Program Files (x86)/Steam/steamapps/common"))
+        bases.append(Path(f"{drive}:/SteamLibrary/steamapps/common"))
+    patterns = (
+        "Spaceflight Simulator*/Spaceflight Simulator*/Spaceflight Simulator*_Data/Managed",
+        "Spaceflight Simulator*/Spaceflight Simulator*_Data/Managed",
+    )
+    found: list[Path] = []
+    for base in bases:
+        if not base.is_dir():
+            continue
+        for pattern in patterns:
+            for p in base.glob(pattern):
+                if p.is_dir() and p not in found:
+                    found.append(p)
+    return found
+
+
+def _dll_classes(pack: Path, game_dir: str = "") -> tuple[set[str], dict[str, str]]:
+    """收集原版与包内 DLL 里的类名，返回（简单类名集合, 类名->来源）。"""
+    import sfs_assembly_rename as rn
+    sources: dict[str, str] = {}
+    for folder in _find_game_managed(game_dir):
+        for dll in folder.glob("*.dll"):
+            try:
+                names = rn.assembly_type_names(dll)
+            except Exception:
+                continue
+            for full in names:
+                sources.setdefault(full.rsplit(".", 1)[-1], f"原版 DLL {dll.name}")
+    if pack.is_file():
+        try:
+            data = json.loads(pack.read_text(encoding="utf-8-sig"))
+            raw = data.get("CodeAssembly")
+            if isinstance(raw, str) and raw:
+                for full in rn.assembly_type_names_blob(base64.b64decode(raw)):
+                    sources.setdefault(full.rsplit(".", 1)[-1], "包内 DLL")
+        except Exception:
+            pass
+    return set(sources), sources
 
 
 def _is_empty_pptr(node) -> bool:
@@ -59,26 +119,51 @@ def _is_empty_pptr(node) -> bool:
             and node.get("m_PathID", 0) == 0)
 
 
-def _walk_required(node, cls: str, out: list[str], path: str = "") -> None:
-    """在组件数据里找必填字段是不是空的。"""
+def _required_from_scripts(toolkit_root: str) -> dict[str, list[str]]:
+    """从 Toolkit 源码读 [Required] 字段，按脚本文件名归类。"""
+    root = Path(toolkit_root)
+    if not root.is_dir():
+        return {}
+    base = root / "Assets/Scripts" if (root / "Assets/Scripts").is_dir() else root / "Assets"
+    out: dict[str, list[str]] = defaultdict(list)
+    for cs in base.rglob("*.cs"):
+        try:
+            text = cs.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for name in REQUIRED_FIELD.findall(text):
+            if name not in out[cs.stem]:
+                out[cs.stem].append(name)
+    return dict(out)
+
+
+def _required_rules(toolkit_root: str = "") -> dict[str, list[str]]:
+    """最终必填表：源码读到的优先，读不到才用兜底。"""
+    rules = {k: list(v) for k, v in REQUIRED_REFS.items()}
+    if toolkit_root:
+        for cls, fields in _required_from_scripts(toolkit_root).items():
+            rules[cls] = fields
+    return rules
+
+
+def _walk_required(node, cls: str, out: list[str],
+                   rules: dict[str, list[str]] | None = None) -> None:
+    """只看组件顶层字段，嵌套结构里的同名字段不算这个类的必填项。"""
     if not isinstance(node, dict):
         return
-    for key, value in node.items():
-        here = f"{path}.{key}" if path else key
-        if key in REQUIRED_REFS.get(cls, []) and _is_empty_pptr(value):
-            out.append(f"{cls}.{here}")
-        if isinstance(value, dict):
-            _walk_required(value, cls, out, here)
-        elif isinstance(value, list):
-            for i, item in enumerate(value):
-                _walk_required(item, cls, out, f"{here}[{i}]")
+    rules = rules if rules is not None else REQUIRED_REFS
+    for key in rules.get(cls, []):
+        if _is_empty_pptr(node.get(key)):
+            out.append(f"{cls}.{key}")
 
 
-def inspect_pack(pack: Path, toolkit_root: str = "") -> dict:
+def inspect_pack(pack: Path, toolkit_root: str = "", game_dir: str = "") -> dict:
     """体检一个 .pack。"""
     pack = Path(pack)
     issues: list[dict] = []
     stats: dict = {}
+    rules = _required_rules(toolkit_root)
+    stats["required_rules"] = len(rules)
     try:
         data = json.loads(pack.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -106,12 +191,18 @@ def inspect_pack(pack: Path, toolkit_root: str = "") -> dict:
                 own = core.custom_monoscript_classes(pack)
             except Exception:
                 own = set()
-            unknown = sorted(classes - native - own)
+            dll_names, _dll_sources = _dll_classes(pack, game_dir)
+            stats["dll_classes"] = len(dll_names)
+            stats["game_dll_dirs"] = len(_find_game_managed(game_dir))
+            covered = sorted((classes - native - own) & dll_names)
+            stats["dll_covered"] = len(covered)
+            unknown = sorted(classes - native - own - dll_names)
             if unknown:
+                detail = [f"{c}（Toolkit 和程序集里都没有）" for c in unknown[:10]]
                 issues.append(_issue(
                     "unknown_class", "error",
-                    f"{len(unknown)} 个类在 Toolkit 里找不到（游戏里很可能没有）",
-                    unknown))
+                    f"{len(unknown)} 个类在 Toolkit 和程序集里都找不到（游戏里很可能没有）",
+                    detail))
         else:
             issues.append(_issue("no_toolkit_scripts", "warn",
                                  "Toolkit 里没有 Assets/Scripts，无法核对类名"))
@@ -147,7 +238,7 @@ def inspect_pack(pack: Path, toolkit_root: str = "") -> dict:
             if pid not in scripts:
                 orphan_scripts.append(f"{key}: 组件 &{obj.path_id} 指向不存在的脚本对象")
                 continue
-            _walk_required(tt, cls or "", empty_refs)
+            _walk_required(tt, cls or "", empty_refs, rules=rules)
             if cls == "PackData":
                 show = tt.get("ShowIcon")
                 icon = tt.get("Icon") or {}
@@ -158,9 +249,11 @@ def inspect_pack(pack: Path, toolkit_root: str = "") -> dict:
                                  f"{key}: {len(orphan_scripts)} 个组件指向不存在的脚本",
                                  orphan_scripts[:10]))
         if empty_refs:
+            counts = Counter(empty_refs)
+            detail = [f"{name} ×{n}" for name, n in counts.most_common(10)]
             issues.append(_issue("empty_required", "warn",
-                                 f"{key}: {len(empty_refs)} 个必填引用为空",
-                                 sorted(set(empty_refs))[:10]))
+                                 f"{key}: {len(empty_refs)} 个必填引用为空（{len(counts)} 种字段）",
+                                 detail))
         if packdata_icon:
             issues.append(_issue("packdata_icon", "warn",
                                  f"{key}: PackData 图标标志自相矛盾", packdata_icon))
@@ -168,7 +261,7 @@ def inspect_pack(pack: Path, toolkit_root: str = "") -> dict:
     return {"ok": True, "kind": "pack", "target": str(pack), "issues": issues, "stats": stats}
 
 
-def inspect_project(root: Path) -> dict:
+def inspect_project(root: Path, toolkit_root: str = "") -> dict:
     """体检一个 Unity 工程（给工程根或 Assets 都行）。"""
     root = Path(root)
     assets = root / "Assets" if (root / "Assets").is_dir() else root
@@ -183,6 +276,10 @@ def inspect_project(root: Path) -> dict:
             continue
         if hit:
             known.add(hit.group(1))
+    if toolkit_root:
+        # 导出工程里的脚本常在宿主 Toolkit，不在导出目录内
+        for guid in _toolkit_script_guids(toolkit_root).values():
+            known.add(guid.lower())
     stats["guids"] = len(known)
     if not known:
         return {"ok": False, "kind": "project", "target": str(assets),
@@ -190,14 +287,26 @@ def inspect_project(root: Path) -> dict:
                 "stats": stats}
 
     dead_scripts: dict[str, list[str]] = defaultdict(list)
-    for prefab in assets.rglob("*.prefab"):
+    # 旧版脚本 GUID 单独记，方便直接告诉用户该换成哪个类
+    legacy_hits: dict[str, list[str]] = defaultdict(list)
+    # prefab 和 .asset 都可能挂脚本，两边都要扫（ce6 的坏 GUID 全在 .asset 里）
+    script_files = sorted(assets.rglob("*.prefab")) + sorted(assets.rglob("*.asset"))
+    stats["script_files"] = len(script_files)
+    for f in script_files:
         try:
-            text = prefab.read_text(encoding="utf-8", errors="ignore")
+            text = f.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         for guid in M_SCRIPT.findall(text):
-            if guid not in known:
-                dead_scripts[guid].append(prefab.name)
+            if guid in LEGACY_SCRIPT_GUIDS:
+                legacy_hits[guid].append(f.name)
+            elif guid not in known:
+                dead_scripts[guid].append(f.name)
+    if legacy_hits:
+        detail = [f"{g} -> {LEGACY_SCRIPT_GUIDS[g]} ×{len(v)}（例：{v[0]}）"
+                  for g, v in sorted(legacy_hits.items(), key=lambda x: -len(x[1]))]
+        issues.append(_issue("legacy_script", "error",
+                             "用了旧版脚本 GUID，导出时没重定向", detail))
     if dead_scripts:
         detail = [f"{g} ×{len(v)}（例：{v[0]}）" for g, v in
                   sorted(dead_scripts.items(), key=lambda x: -len(x[1]))[:10]]
@@ -210,15 +319,18 @@ def inspect_project(root: Path) -> dict:
             text = mat.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for guid in GUID_ANY.findall(text):
-            if guid not in known and guid not in BUILTIN_GUIDS:
-                dead_assets[guid].append(mat.name)
+        for line in text.splitlines():
+            # type: 3 是 Unity 内置资源（shader / 内置贴图），工程里没有 meta 是正常的
+            if "guid:" not in line or "type: 3" in line:
+                continue
+            for guid in GUID_ANY.findall(line):
+                if guid not in known and guid not in BUILTIN_GUIDS:
+                    dead_assets[guid].append(mat.name)
     if dead_assets:
         detail = [f"{g} ×{len(v)}（例：{v[0]}）" for g, v in
                   sorted(dead_assets.items(), key=lambda x: -len(x[1]))[:10]]
-        # 材质常引用游戏内置 shader，那类引用在 Toolkit 工程里本来就查不到，只作提示
         issues.append(_issue("dead_asset", "info",
-                             f"{len(dead_assets)} 种资产 GUID 在工程里查不到（可能是游戏内置 shader）",
+                             f"{len(dead_assets)} 种资产 GUID 在工程里查不到（可能来自别的资源包）",
                              detail))
 
     asm: dict[str, list[str]] = defaultdict(list)
@@ -241,7 +353,70 @@ def inspect_project(root: Path) -> dict:
     return {"ok": True, "kind": "project", "target": str(assets), "issues": issues, "stats": stats}
 
 
-def fix_safe(target: Path) -> tuple[list[str], list[str]]:
+def _toolkit_script_guids(toolkit_root: str) -> dict[str, str]:
+    """读 Toolkit 里脚本类名到 GUID 的对照。"""
+    root = Path(toolkit_root)
+    if not root.is_dir():
+        return {}
+    base = root / "Assets/Scripts" if (root / "Assets/Scripts").is_dir() else root / "Assets"
+    out: dict[str, str] = {}
+    for meta in base.rglob("*.cs.meta"):
+        try:
+            hit = META_GUID.search(meta.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+        if hit:
+            out[meta.name[:-len(".cs.meta")]] = hit.group(1)
+    return out
+
+
+def _backup_root(target: Path) -> Path:
+    """备份放工程外，免得被 Unity 当资源导入。"""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    cur = target.resolve()
+    for p in [cur] + list(cur.parents):
+        if p.name.lower() == "assets":
+            proj = p.parent
+            return proj.parent / f"{proj.name}_doctor_backup_{stamp}"
+    return cur.parent / f"{cur.name}_doctor_backup_{stamp}"
+
+
+def _redirect_legacy_guids(target: Path, toolkit_root: str) -> list[str]:
+    """把 .prefab / .asset 里已知的旧脚本 GUID 指向当前 Toolkit。"""
+    assets = target / "Assets" if (target / "Assets").is_dir() else target
+    tk_guids = _toolkit_script_guids(toolkit_root)
+    mapping: dict[str, str] = {}
+    for old, cls in LEGACY_SCRIPT_GUIDS.items():
+        new = tk_guids.get(cls)
+        if new and new != old:
+            mapping[old] = new
+    if not mapping:
+        return []
+
+    backup = _backup_root(target)
+    done: list[str] = []
+    files = sorted(assets.rglob("*.prefab")) + sorted(assets.rglob("*.asset"))
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        new_text = text
+        for old, new in mapping.items():
+            pattern = re.compile(
+                r"(m_Script:\s*\{fileID:\s*11500000,\s*guid:\s*)" + re.escape(old))
+            new_text = pattern.sub(lambda m: m.group(1) + new, new_text)
+        if new_text == text:
+            continue
+        dst = backup / f.relative_to(assets)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst)
+        f.write_text(new_text, encoding="utf-8")
+        done.append(f"{f.name}: 旧脚本 GUID 已指向当前 Toolkit（备份在工程外）")
+    return done
+
+
+def fix_safe(target: Path, toolkit_root: str = "") -> tuple[list[str], list[str]]:
     """只做不会损坏数据的修复，返回（做成的, 没做的原因）。"""
     target = Path(target)
     done: list[str] = []
@@ -253,6 +428,11 @@ def fix_safe(target: Path) -> tuple[list[str], list[str]]:
             done += [f"同名程序集副本已迁出 Assets：{m}" for m in moved]
         else:
             skipped.append("没有需要迁出的同名程序集副本")
+        redirected = _redirect_legacy_guids(target, toolkit_root)
+        if redirected:
+            done += redirected
+        elif toolkit_root:
+            skipped.append("没有旧版脚本 GUID 需要重定向")
         return done, skipped
 
     # 包：只修 PackData 的图标标志
@@ -339,7 +519,7 @@ def _script_class_map(env) -> dict[int, str]:
     return out
 
 
-def find_unknown_components(target: Path, toolkit_root: str = "") -> list[dict]:
+def find_unknown_components(target: Path, toolkit_root: str = "", game_dir: str = "") -> list[dict]:
     """列出「游戏里没有的脚本组件」，包和工程都支持。
 
     包：按类名聚合（类名来自 MonoScript），附带挂载对象名。
@@ -385,6 +565,7 @@ def find_unknown_components(target: Path, toolkit_root: str = "") -> list[dict]:
         own = core.custom_monoscript_classes(target)
     except Exception:
         own = set()
+    dll_names, _dll_sources = _dll_classes(target, game_dir)
 
     agg: dict[str, dict] = {}
     for key in ("WindowsBuild", "AndroidBuild", "MacBuild", "IOS_Build"):
@@ -411,7 +592,7 @@ def find_unknown_components(target: Path, toolkit_root: str = "") -> list[dict]:
             except Exception:
                 continue
             cls = scripts.get((tt.get("m_Script") or {}).get("m_PathID"))
-            if not cls or cls in native or cls in own:
+            if not cls or cls in native or cls in own or cls in dll_names:
                 continue
             slot = agg.setdefault(cls, {"key": cls, "label": cls, "kind": "pack",
                                         "count": 0, "platforms": [], "where": []})

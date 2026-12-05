@@ -118,7 +118,7 @@ TEXT = {
         "repair_pick_project": "选工程",
         "btn_doctor": "体检",
         "btn_fix": "安全修复",
-        "repair_note": "安全修复目前只做两种：PackData 图标标志归一化、同名程序集副本迁出 Assets。删组件这类会丢功能的操作不在这里做。",
+        "repair_note": "安全修复做三件事：PackData 图标标志归一化、同名程序集副本迁出 Assets、把已知旧脚本 GUID 指向当前 Toolkit（需填 Toolkit 目录）。删组件这类会丢功能的操作不在这里做。",
         "repair_need_target": "请先选择要体检的 .pack 或工程目录。",
         "repair_stat_target": "[体检] {kind}: {path}",
         "repair_doctor_ok": "✅ 体检通过，没有发现问题",
@@ -423,6 +423,8 @@ TEXT = {
         "log_verify_hit": "[校验] 导出工程脚本引用 命中 {hit}/{total} 缺失 {miss}",
         "log_verify_missing": "[校验] [!] {n} 个 prefab 存在缺失脚本引用 {files}",
         "log_verify_fail": "[校验] 自检脚本引用失败 不影响导出结果 {exc}",
+        "postcheck_ok": "[校验] 导出后总检通过 无悬空引用和旧版脚本",
+        "postcheck_found": "[校验] [!] 发现 {n} 类问题 详见上方明细",
         "log_gate_blocked": "[闸门] [!!] 仍有 {n} 个脚本 GUID 找不到对应脚本 共 {refs} 处引用会挂空",
         "log_gate_stop": "[闸门] [!!] 已拒绝合并进 Toolkit 免得把挂空的 prefab 灌进去 详见 {path}",
         "log_gate_classes": "[闸门] [!!] 未接上的类 {classes}",
@@ -451,7 +453,7 @@ TEXT = {
         "repair_pick_project": "Pick project",
         "btn_doctor": "Inspect",
         "btn_fix": "Safe repair",
-        "repair_note": "Safe repair currently does two things: normalize the PackData icon flag, and move duplicate assembly copies out of Assets. Anything that removes components is not done here.",
+        "repair_note": "Safe repair does three things: normalize the PackData icon flag, move duplicate assembly copies out of Assets, and point known legacy script GUIDs at the current Toolkit (requires a Toolkit path). Anything that removes components is not done here.",
         "repair_need_target": "Pick a .pack or a project folder first.",
         "repair_stat_target": "[inspect] {kind}: {path}",
         "repair_doctor_ok": "✅ No problems found",
@@ -756,6 +758,8 @@ TEXT = {
         "log_verify_hit": "[Verify] Exported project script refs: hit {hit}/{total}, missing {miss}",
         "log_verify_missing": "[Verify] [!] {n} prefabs have missing script refs: {files}",
         "log_verify_fail": "[Verify] Self-check of script refs failed; export result unaffected: {exc}",
+        "postcheck_ok": "[Check] Post-export check passed; no dangling refs or legacy scripts",
+        "postcheck_found": "[Check] [!] {n} issue types found; see details above",
         "log_gate_blocked": "[GATE] [!!] {n} script GUIDs still have no matching script; {refs} refs would hang",
         "log_gate_stop": "[GATE] [!!] Refused to merge into Toolkit so hanging prefabs are not injected. See {path}",
         "log_gate_classes": "[GATE] [!!] Classes not wired up: {classes}",
@@ -2119,6 +2123,22 @@ class LogicMixin:
                         pass
             except Exception as exc:
                 log(self.t("log_verify_fail", exc=exc))
+
+            # 4.5) 导出后总校验：GUID 悬空 / 旧版脚本 / 编译语法 / ZIP 落点
+            #      只报 error 级问题，shader 之类的 info 提示不打扰用户
+            try:
+                import sfs_pack_doctor as post_check
+                report = post_check.inspect_project(exported_dir, toolkit_dir)
+                errors = [it for it in report.get("issues", []) if it.get("level") == "error"]
+                if errors:
+                    for it in errors:
+                        detail = "; ".join(it.get("detail", [])[:3])
+                        log(f"[校验] [!] {it['title']}：{detail}")
+                    log(self.t("postcheck_found", n=len(errors)))
+                else:
+                    log(self.t("postcheck_ok"))
+            except Exception as exc:
+                log(f"[校验] 自检失败 {exc}")
 
         # 增量索引：记录本次导出（失败不影响本次结果）
         # 注意 record_export 的 parts 要的是**部件名列表**，不是数量；
