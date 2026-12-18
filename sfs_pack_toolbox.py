@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import os
 import json
 import re
 import shutil
@@ -135,7 +137,8 @@ def _backup_target_root(toolkit_root: Path, entry: BackupEntry, rel: str) -> Pat
     if candidate.parent.is_dir() or candidate.exists():
         return candidate
     name = Path(rel).name
-    hits = [p for p in tk.rglob(name) if p.is_file() and BACKUP_ROOTNAME not in p.parts]
+    hits = [p for p in tk.rglob(name) if p.is_file() and not p.is_symlink()
+            and BACKUP_ROOTNAME not in p.parts]
     if len(hits) == 1:
         return hits[0]
     return None
@@ -182,10 +185,37 @@ def restore_backup(
     wanted = [f for f in wanted if not f.endswith(("dangling_manifest.txt", "MERGE_README.md"))]
 
     plan: list[dict] = []
+    tk_root = tk.resolve()
+    entry_root = Path(entry.path).resolve()
     for rel in wanted:
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            plan.append({"rel": rel, "action": "skip", "reason": "非法相对路径"})
+            continue
+        src_file = entry.path / rel
+        try:
+            src_resolved = src_file.resolve(strict=False)
+        except OSError:
+            plan.append({"rel": rel, "action": "skip", "reason": "源路径无法解析"})
+            continue
+        if (src_file.is_symlink() or src_resolved != entry_root
+                and entry_root not in src_resolved.parents):
+            plan.append({"rel": rel, "action": "skip", "reason": "源路径越界或为符号链接"})
+            continue
         dest = _backup_target_root(tk, entry, rel)
         if dest is None:
             plan.append({"rel": rel, "action": "skip", "reason": "无法映射回 Toolkit 位置"})
+            continue
+        try:
+            dest_resolved = dest.resolve(strict=False)
+        except OSError:
+            plan.append({"rel": rel, "action": "skip", "reason": "目标路径无法解析"})
+            continue
+        if dest_resolved != tk_root and tk_root not in dest_resolved.parents:
+            plan.append({"rel": rel, "action": "skip", "reason": "目标路径越出 Toolkit"})
+            continue
+        if dest.is_symlink():
+            plan.append({"rel": rel, "action": "skip", "reason": "目标是符号链接"})
             continue
         plan.append({
             "rel": rel,
@@ -213,7 +243,7 @@ def restore_backup(
 
     pre_backup = ""
     if safety_backup and restorable:
-        stamp = time.strftime("%Y%m%d_%H%M%S") + "_prerestore"
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex() + "_prerestore"
         pre_root = tk / BACKUP_ROOTNAME / stamp
         for item in restorable:
             dest = Path(item["dest"])
@@ -498,12 +528,14 @@ def resolve_asset_ripper_version(executable) -> dict:
     except (OSError, subprocess.SubprocessError):
         pass
 
-    # 2) Windows 文件版本（PE 资源），用 PowerShell 取，避免额外依赖
+    # 2) Windows 文件版本（PE 资源），路径转义后走 EncodedCommand，避免拼接注入
     if not out["version"]:
         try:
+            safe_exe = str(exe).replace("'", "''")
+            script = f"(Get-Item -LiteralPath '{safe_exe}').VersionInfo.FileVersion"
+            encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 f"(Get-Item -LiteralPath '{exe}').VersionInfo.FileVersion"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                 capture_output=True, text=True, timeout=20,
                 encoding="utf-8", errors="ignore",
             )
@@ -538,7 +570,7 @@ class DiagnosticLog:
     def __init__(self, log_dir, *, app_version: str = "", keep_days: int = 30):
         self.dir = Path(log_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.stamp = time.strftime("%Y%m%d_%H%M%S")
+        self.stamp = time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex()
         self.log_path = self.dir / f"{self.stamp}.log"
         self.app_version = app_version
         self.keep_days = keep_days

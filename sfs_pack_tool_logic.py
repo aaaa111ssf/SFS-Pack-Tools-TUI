@@ -1315,7 +1315,7 @@ def extract_texts(input_file: str, output_file: str, translate, log) -> None:
         log(translate("scan", build=build))
         try:
             import sfs_pack_core as _core
-            environment = _core.load_env_cached(input_file, build, base64.b64decode(data[build]),
+            environment = _core.load_env_cached(input_file, build, base64.b64decode(data[build], validate=True),
                                                 loader=UnityPy)
         except Exception as exc:
             log(translate("unpack_error", build=build, error=exc))
@@ -1363,12 +1363,23 @@ def write_translation(input_file: str, translation_file: str, author: str, trans
     except Exception as exc:
         log(translate("read_failed", error=exc))
         return
+    if not isinstance(data, dict):
+        log(translate("read_failed", error=".pack 根节点不是 JSON 对象"))
+        return
+    if not isinstance(translations, dict):
+        log(translate("read_failed", error="翻译 JSON 根节点必须是对象（key -> 字符串）"))
+        return
+    bad_keys = [k for k, v in translations.items() if not isinstance(k, str) or not isinstance(v, str)]
+    if bad_keys:
+        log(translate("read_failed", error=f"翻译 JSON 有 {len(bad_keys)} 个键或值不是字符串，例：{bad_keys[0]!r}"))
+        return
     # 跳过“人工确认区”：不在标准翻译表里的疑似变量即使写了也绝不写回 Pack。
     translations = {
         source: target
         for source, target in translations.items()
-        if isinstance(source, str) and source != target and source != CANDIDATES_KEY
+        if source != target and source != CANDIDATES_KEY
     }
+    succeeded_platforms = 0
     kept_total = 0              # 因是标识符而跳过的条数（只做日志提示）
     for build in PLATFORM_KEYS:
         if not data.get(build):
@@ -1378,7 +1389,7 @@ def write_translation(input_file: str, translation_file: str, author: str, trans
             import sfs_pack_core as _core
             # 写回会改对象再重新打包，绝不能共用缓存：先清掉这个包的缓存再直连解析
             _core.invalidate_env_cache(input_file)
-            environment = UnityPy.load(base64.b64decode(data[build]))
+            environment = UnityPy.load(base64.b64decode(data[build], validate=True))
         except Exception as exc:
             log(translate("decode_failed", build=build, error=exc))
             continue
@@ -1399,16 +1410,27 @@ def write_translation(input_file: str, translation_file: str, author: str, trans
                 continue
         try:
             data[build] = base64.b64encode(environment.file.save(packer="lzma")).decode("utf-8")
+            succeeded_platforms += 1
             log(translate("write_done", build=build, count=changed))
         except Exception as exc:
             log(translate("save_failed", build=build, error=exc))
     if kept_total:
         log(translate("write_identifiers_kept", count=kept_total))
+    if succeeded_platforms == 0:
+        log(translate("output_failed", error="没有任何平台写回成功 未生成 -CN.pack"))
+        return
     output = Path(input_file).with_name(f"{Path(input_file).stem}-CN.pack")
+    tmp = output.with_name(output.name + ".tmp")
     try:
-        output.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, output)
         log(translate("pack_done", path=output))
     except OSError as exc:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         log(translate("output_failed", error=exc))
 
 
@@ -1430,13 +1452,15 @@ def decode_build_payload(build_value: object) -> bytes | None:
     若把空值平台当"存在"保留，剥出来的包会带一个游戏加载不了的空平台块
     （实测有些包的字段就存在但值为空，如 CodeAssembly）。
     """
-    if not isinstance(build_value, str):
+    if not isinstance(build_value, str) or len(build_value) > 256 * 1024 * 1024:
         return None
     try:
-        payload = base64.b64decode(build_value)
+        payload = base64.b64decode(build_value, validate=True)
     except (ValueError, TypeError):
         return None
-    return payload if payload else None
+    if not payload:
+        return None
+    return payload
 
 
 def count_bundle_parts(payload: bytes) -> int:
@@ -1497,7 +1521,7 @@ def analyze_pack(input_file: str, translate, log, progress=None) -> None:
     assembly = data.get("CodeAssembly")
     if isinstance(assembly, str) and assembly.strip():
         try:
-            log(translate("assembly", size=human_size(len(base64.b64decode(assembly, validate=False)))))
+            log(translate("assembly", size=human_size(len(base64.b64decode(assembly, validate=True)))))
         except Exception:
             log(translate("assembly", size=human_size(len(assembly))))
     else:
@@ -1527,7 +1551,7 @@ def analyze_pack(input_file: str, translate, log, progress=None) -> None:
     log(translate("analyze_done", builds=build_count, parts=part_total, total=human_size(total)))
 
 
-def strip_pack(input_file: str, output_file: str, platform_keys, translate, log, progress=None) -> None:
+def strip_pack(input_file: str, output_file: str, platform_keys, translate, log, progress=None) -> bool:
     """剥离到目标平台：只保留 platform_keys 中的平台与 CodeAssembly，删除其他平台 Build。
 
     剥离前先扫描包信息（剥离校验）：
@@ -1539,20 +1563,20 @@ def strip_pack(input_file: str, output_file: str, platform_keys, translate, log,
     """
     if not input_file:
         log(translate("strip_no_pack"))
-        return
+        return False
     if isinstance(platform_keys, str):
         platform_keys = [platform_keys]
     wanted = [k for k in BUILD_ORDER if k in set(platform_keys)]
     if not wanted:
         log(translate("strip_fail", error="未指定任何有效平台"))
-        return
+        return False
     if progress:
         progress(0.15, "progress_step_scan")
     try:
         data = json.loads(Path(input_file).read_text(encoding="utf-8-sig"))
     except Exception as exc:
         log(translate("strip_read_fail", error=exc))
-        return
+        return False
     # ---- 剥离前扫描：包内实有平台与体积 ----
     present = [k for k in BUILD_ORDER if decode_build_payload(data.get(k)) is not None]
     present_txt = "、".join(PLATFORM_NAMES.get(k, k) for k in present) if present else "无"
@@ -1567,7 +1591,7 @@ def strip_pack(input_file: str, output_file: str, platform_keys, translate, log,
         # 游戏根本加载不了的 .pack，而界面上还显示“剥离完成”。
         wanted_txt = "、".join(PLATFORM_NAMES.get(k, k) for k in wanted)
         log(translate("strip_no_target", wanted=wanted_txt, present=present_txt))
-        return
+        return False
     missing = [k for k in wanted if k not in present]
     if missing:
         missing_txt = "、".join(PLATFORM_NAMES.get(k, k) for k in missing)
@@ -1577,7 +1601,7 @@ def strip_pack(input_file: str, output_file: str, platform_keys, translate, log,
         try:
             if Path(output_file).resolve() == Path(input_file).resolve():
                 log(translate("strip_output_is_input"))
-                return
+                return False
         except OSError:
             pass
     log(translate("strip_start"))
@@ -1608,10 +1632,11 @@ def strip_pack(input_file: str, output_file: str, platform_keys, translate, log,
         Path(output_file).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
         log(translate("strip_fail", error=exc))
-        return
+        return False
     if progress:
         progress(1.0, "progress_strip_done")
     log(translate("strip_done", out=output_file, size=human_size(Path(output_file).stat().st_size)))
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1807,8 +1832,7 @@ class LogicMixin:
         只跑「清暂存 → export_project → repair_toolkit」。export_project 内部大量
         使用 self.input_file，所以这里临时切换并在 finally 里还原。
         """
-        stage_root = Path(tempfile.gettempdir()) / "SFS_Pack_Stage"
-        stage_root.mkdir(parents=True, exist_ok=True)
+        stage_root = Path(tempfile.mkdtemp(prefix="sfs_pack_stage_"))
         out = Path(output) if output else stage_root / f"{pack.stem}_export"
         toolkit_dir = self.toolkit_dir_var.get().strip()
         previous = getattr(self, "input_file", "")
@@ -2298,15 +2322,13 @@ class LogicMixin:
             return False  # 就地拒绝：一个文件都没写，合并包仍留在原处供人工处理
 
         # --- P1-2 预检：本次的 .cs 源码与 Toolkit 已有脚本撞同名类型 → Unity CS0101 ---
-        # 这里与上面的程序集预检故意**反着来**：预检自身出错时放行，不拒绝。
-        # 因为两者出错的后果不对称——程序集那条漏了会静默顶掉别人已装好的模组，
-        # 而源码这条漏了最坏是 Unity 打开时报 CS0101（当场可见、用户自己就能修）。
-        # 判不准就放行 + 打日志，比"因为一个预检 bug 拦住所有人并入"划算。
+        # 判不准时保守拒绝，不把潜在冲突留给 Unity 编译阶段才暴露
         try:
             src_conflicts = keepalive.detect_source_type_conflicts(toolkit_dir, package_dir)
         except Exception as exc:
-            src_conflicts = []
             log(self.t("install_src_conflict_scan_fail", error=exc))
+            log("[安装] 源码冲突预检失败 已拒绝并入（避免 Unity 编译阶段才报 CS0101）")
+            return False
         if src_conflicts:
             for c in src_conflicts:
                 log(self.t("install_src_conflict_item", **c))
@@ -2350,7 +2372,9 @@ class LogicMixin:
 
         repairable_suffixes = {".prefab", ".mat", ".asset"}
         written = written_parts = skipped_existing = repaired = replaced_stale = 0
-        backup_root = toolkit_dir / "_PackToolBackup" / time.strftime("%Y%m%d_%H%M%S")
+        backup_root = toolkit_dir / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex())
+        added_files: list[Path] = []
+        replaced_files: list[tuple[Path, Path]] = []
         try:
             for src in sorted(pkg_assets.rglob("*")):
                 if not src.is_file():
@@ -2373,6 +2397,7 @@ class LogicMixin:
                                 pass  # 备份失败就不动它，宁可漏修不可误覆盖
                             else:
                                 shutil.copy2(src, dest)
+                                replaced_files.append((dest, saved))
                                 replaced_stale += 1
                                 continue
                     # 例外 2：这份是"引用悬空"的坏资产，而包里这份更好
@@ -2394,6 +2419,7 @@ class LogicMixin:
                                 pass  # 备份失败就不动它，宁可漏修不可误覆盖
                             else:
                                 shutil.copy2(src, dest)
+                                replaced_files.append((dest, saved))
                                 repaired += 1
                                 log(self.t("install_repaired", name=dest.name, before=old_bad, after=new_bad))
                                 continue
@@ -2401,12 +2427,25 @@ class LogicMixin:
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest)
+                added_files.append(dest)
                 written += 1
                 if src.suffix.lower() == ".prefab":
                     written_parts += 1
         except OSError as exc:
             log(self.t("install_failed", error=exc))
-            return True  # 半途失败已报日志：不额外触发"被拒"分支的跳过逻辑
+            # 写一半失败：清掉本次新增文件，并从备份恢复本次替换过的文件
+            for path in reversed(added_files):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for path, saved in reversed(replaced_files):
+                try:
+                    shutil.copy2(saved, path)
+                except OSError:
+                    pass
+            log(f"[安装] 已回滚本次写入 {len(added_files)} 个文件，恢复 {len(replaced_files)} 个原文件")
+            return False
         if replaced_stale:
             log(self.t("install_replaced_stale", n=replaced_stale, path=backup_root))
         if repaired:

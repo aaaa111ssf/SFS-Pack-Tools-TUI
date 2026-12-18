@@ -11,10 +11,13 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import hashlib
 import time
 import urllib.error
 import urllib.parse
@@ -26,9 +29,36 @@ from typing import Iterable
 SCRIPT_DIR = Path(__file__).resolve().parent
 # 单文件 EXE 运行时解压到临时目录；AssetRipper 需放在 EXE 旁而非临时目录。
 RUNTIME_DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else SCRIPT_DIR
+
+
+def cache_root() -> Path:
+    """可写缓存目录：优先用户应用数据目录，程序装到只读目录也能用。"""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+    if base:
+        return Path(base) / "SFS_Pack_Tool"
+    return Path.home() / ".sfs_pack_tool"
 ASSET_RIPPER_REPOSITORY = "https://github.com/AssetRipper/AssetRipper/releases/latest/download"
 ASSET_RIPPER_CRASH_CODES = {3221226505, -1073740791}
 BUILD_KEYS = ("WindowsBuild", "AndroidBuild", "MacBuild", "IOS_Build")
+# 下载默认固定到与内置版一致的版本，避免 latest 漂移
+ASSET_RIPPER_DEFAULT_VERSION = "1.1.4"
+ASSET_RIPPER_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+MAX_PACK_BYTES = 256 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 400 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 20000
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+OUTPUT_MARKER = ".sfs_pack_tool_output"
+
+
+def normalize_ripper_version(version: str | None) -> str | None:
+    """校验 AssetRipper 版本号，只允许 x.y.z 或 vx.y.z，防止路径/URL 注入。"""
+    if version is None or str(version).strip() == "":
+        return None
+    match = ASSET_RIPPER_VERSION_RE.fullmatch(str(version).strip())
+    if not match:
+        raise ExportError(
+            f"AssetRipper 版本号不合法 {version!r} 只允许形如 1.1.4 或 v1.1.4")
+    return match.group(1)
 
 
 class ExportError(RuntimeError):
@@ -98,6 +128,7 @@ def bundled_asset_ripper_candidates() -> list[Path]:
     if not getattr(sys, "frozen", False):
         roots.append(SCRIPT_DIR)             # 源码模式：build_kit/third_party/...
     roots.append(RUNTIME_DATA_DIR)           # 旧版约定 exe/脚本旁 .assetripper
+    roots.append(cache_root())               # 用户可写缓存目录
 
     result: list[Path] = []
     seen: set[str] = set()
@@ -114,13 +145,45 @@ def bundled_asset_ripper_candidates() -> list[Path]:
     return result
 
 
+def _validate_archive_count_and_size(names: list[str], sizes: list[int]) -> None:
+    """限制归档成员数量和总展开大小，防压缩炸弹。"""
+    if len(names) > MAX_ARCHIVE_MEMBERS:
+        raise ExportError(f"压缩包成员过多 {len(names)} 超过上限 {MAX_ARCHIVE_MEMBERS}")
+    total = sum(max(0, n) for n in sizes)
+    if total > MAX_ARCHIVE_BYTES:
+        raise ExportError(f"压缩包展开后过大 {total} 字节 超过上限 {MAX_ARCHIVE_BYTES}")
+
+
 def _validate_zip_members(archive: zipfile.ZipFile, root: Path) -> None:
-    """校验 zip 内所有成员都在 root 之下，拒绝绝对路径 / .. 路径穿越。"""
+    """校验 zip 内所有成员都在 root 之下，拒绝绝对路径 / .. / 符号链接。"""
     root = root.resolve()
-    for info in archive.infolist():
+    infos = archive.infolist()
+    _validate_archive_count_and_size([i.filename for i in infos], [i.file_size for i in infos])
+    for info in infos:
         name = info.filename
         if name.startswith("/") or name.startswith("\\") or ":" in name.split("/", 1)[0]:
             raise ExportError(f"压缩包含非法绝对路径成员 {name}")
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            raise ExportError(f"压缩包含符号链接成员 {name} 已拒绝")
+        dest = (root / name).resolve()
+        if dest != root and root not in dest.parents:
+            raise ExportError(f"压缩包成员路径越界 路径穿越 {name}")
+
+
+def _validate_tar_members(archive: tarfile.TarFile, root: Path) -> None:
+    """校验 tar 成员：只允许普通文件和目录，全程在 root 内，且限制数量与大小。"""
+    root = root.resolve()
+    members = archive.getmembers()
+    _validate_archive_count_and_size([m.name for m in members], [m.size for m in members])
+    for member in members:
+        name = member.name
+        if not name or name.startswith(("/", "\\")) or ":" in name.split("/", 1)[0]:
+            raise ExportError(f"压缩包含非法绝对路径成员 {name}")
+        if ".." in Path(name).parts:
+            raise ExportError(f"压缩包成员路径越界 路径穿越 {name}")
+        if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+            raise ExportError(f"压缩包含不支持的成员类型（链接/设备等） {name} 已拒绝")
         dest = (root / name).resolve()
         if dest != root and root not in dest.parents:
             raise ExportError(f"压缩包成员路径越界 路径穿越 {name}")
@@ -128,20 +191,36 @@ def _validate_zip_members(archive: zipfile.ZipFile, root: Path) -> None:
 
 def install_asset_ripper(tool_directory: Path, version: str | None = None) -> Path:
     """下载官方发行包，解压后返回 GUI Free 可执行文件。"""
+    version = normalize_ripper_version(version) or ASSET_RIPPER_DEFAULT_VERSION
     asset_name = platform_asset_name()
-    url = (
-        f"https://github.com/AssetRipper/AssetRipper/releases/download/{version}/{asset_name}"
-        if version else f"{ASSET_RIPPER_REPOSITORY}/{asset_name}"
-    )
-    download_path = tool_directory.parent / f"{version or 'latest'}_{asset_name}"
+    url = f"https://github.com/AssetRipper/AssetRipper/releases/download/{version}/{asset_name}"
+    download_path = tool_directory.parent / f"v{version}_{asset_name}"
 
     tool_directory.mkdir(parents=True, exist_ok=True)
-    label = f"兼容版 {version}" if version else "最新版"
-    log(f"[*] 未找到 AssetRipper 正在下载{label} {asset_name}")
+    log(f"[*] 未找到 AssetRipper 正在下载兼容版 {version} {asset_name}")
+    part_path = download_path.with_name(download_path.name + ".part")
+    digest = hashlib.sha256()
     try:
-        with urllib.request.urlopen(url, timeout=60) as response, download_path.open("wb") as output:
-            shutil.copyfileobj(response, output)
-    except urllib.error.URLError as exc:
+        with urllib.request.urlopen(url, timeout=60) as response, part_path.open("wb") as output:
+            total = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise ExportError(
+                        f"AssetRipper 发行包超过 {MAX_DOWNLOAD_BYTES // 1024 // 1024} MB 已中止下载")
+                digest.update(chunk)
+                output.write(chunk)
+        os.replace(part_path, download_path)
+        log(f"[*] 已下载 {asset_name} {total:,} 字节 sha256={digest.hexdigest()}")
+    except (urllib.error.URLError, OSError) as exc:
+        if part_path.exists():
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
         raise ExportError(f"下载 AssetRipper 失败 {exc} 可手动下载后使用 --asset-ripper 指定可执行文件") from exc
 
     try:
@@ -152,11 +231,9 @@ def install_asset_ripper(tool_directory: Path, version: str | None = None) -> Pa
                 archive.extractall(root)
         else:
             with tarfile.open(download_path, mode="r:xz") as archive:
-                # filter="data" 仅 Python>=3.12 支持；旧版本退化为默认提取（AssetRipper 为官方可信包）。
-                if sys.version_info >= (3, 12):
-                    archive.extractall(tool_directory, filter="data")
-                else:
-                    archive.extractall(tool_directory)
+                # 旧 Python 也走同一套安全校验，不依赖 3.12 的 filter
+                _validate_tar_members(archive, tool_directory.resolve())
+                archive.extractall(tool_directory)
     except (OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
         raise ExportError(f"解压 AssetRipper 失败 {exc}") from exc
     finally:
@@ -183,6 +260,7 @@ def resolve_asset_ripper(
     `version` 用于「内置版反编译效果不好」时换版本；给了 version 就**跳过内置版**，
     否则"指定版本"会被内置版静默顶掉、用户以为换了其实没换——这种静默失败必须避免。
     """
+    version = normalize_ripper_version(version)
     if user_value:
         candidate = Path(user_value).expanduser().resolve()
         if not candidate.is_file():
@@ -191,7 +269,7 @@ def resolve_asset_ripper(
 
     if version:
         # 1) 已下载缓存优先（重复导出同一版本不必再下一遍）
-        target = RUNTIME_DATA_DIR / ".assetripper" / f"v{version}"
+        target = cache_root() / ".assetripper" / f"v{version}"
         cached = list(executable_candidates(target)) if target.is_dir() else []
         if cached:
             log(f"[*] 复用已下载的 AssetRipper {version}")
@@ -225,10 +303,17 @@ def resolve_asset_ripper(
             f"未找到 AssetRipper 内置版本缺失 请确认以下位置存在"
             f"AssetRipper.GUI.Free.exe {hint} 或使用 --asset-ripper 指定其它可执行文件"
         )
-    return install_asset_ripper(RUNTIME_DATA_DIR / ".assetripper")
+    return install_asset_ripper(cache_root() / ".assetripper")
 
 
 def read_pack(input_path: Path) -> dict:
+    try:
+        size = input_path.stat().st_size
+    except OSError as exc:
+        raise ExportError(f"无法读取 .pack JSON {exc}") from exc
+    if size > MAX_PACK_BYTES:
+        raise ExportError(
+            f".pack 文件过大 {size:,} 字节 超过上限 {MAX_PACK_BYTES // 1024 // 1024} MB 已拒绝")
     try:
         with input_path.open("r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
@@ -259,6 +344,8 @@ def decode_pack_resources(input_path: Path, destination: Path, platforms: str = 
         if not isinstance(value, str):
             log(f"[!] 跳过 {key} 该字段不是 Base64 字符串")
             continue
+        if len(value) > MAX_PACK_BYTES:
+            raise ExportError(f"{key} 字段过大 {len(value):,} 字符 超过上限已拒绝")
         try:
             raw = base64.b64decode(value, validate=True)
         except (ValueError, UnicodeError) as exc:
@@ -285,6 +372,8 @@ def decode_pack_resources(input_path: Path, destination: Path, platforms: str = 
 
     code_assembly = data.get("CodeAssembly")
     if isinstance(code_assembly, str) and code_assembly:
+        if len(code_assembly) > MAX_PACK_BYTES:
+            raise ExportError(f"CodeAssembly 字段过大 {len(code_assembly):,} 字符 超过上限已拒绝")
         try:
             assembly_bytes = base64.b64decode(code_assembly, validate=True)
             assembly_path = destination / "CodeAssembly.dll"
@@ -339,8 +428,11 @@ def wait_for_server(base_url: str, process: subprocess.Popen[object], log_path: 
             raise AssetRipperExitError(process.returncode, log_path)
         try:
             with urllib.request.urlopen(f"{base_url}/", timeout=2) as response:
-                if response.status == 200:
+                body = response.read(8192)
+                # 确认响应确实来自 AssetRipper，避免把别的本机服务当成导出端
+                if response.status == 200 and b"assetripper" in body.lower():
                     return
+                latest_error = "端口返回内容不是 AssetRipper"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             latest_error = str(exc)
         time.sleep(0.4)
@@ -485,7 +577,7 @@ def _payload_candidates(text: str):
     """从 Unity YAML 里取出可能的二进制载荷：byte[] 会被写成 base64 或 hex 长串。"""
     for m in re.finditer(r"[A-Za-z0-9+/]{64,}={0,2}", text):
         try:
-            data = base64.b64decode(m.group(), validate=False)
+            data = base64.b64decode(m.group(), validate=True)
         except (ValueError, UnicodeError):
             continue
         if len(data) >= 64:
@@ -745,11 +837,22 @@ def resolve_output_paths(
             log(f"[*] 为保护已有文件 ZIP 将保存为 {zip_path}")
         return output_dir, zip_path, False
 
-    # --overwrite：清掉同名旧产物，然后原地写
+    # --overwrite：只删本工具生成且带标记的目录，绝不删用户自有目录
     cleared = False
-    if requested_output.is_dir():
+    if requested_output.exists():
+        if not requested_output.is_dir():
+            raise ExportError(f"--overwrite 目标不是目录 {requested_output}")
+        if any(requested_output.iterdir()):
+            marker = requested_output / OUTPUT_MARKER
+            if not marker.is_file():
+                raise ExportError(
+                    f"--overwrite 拒绝删除非本工具生成的目录 {requested_output}"
+                    f"（缺少标记 {OUTPUT_MARKER}，请手动清理或换输出目录）")
         log(f"[*] --overwrite 已启用 清理旧输出目录 {requested_output}")
-        shutil.rmtree(requested_output, ignore_errors=True)
+        try:
+            shutil.rmtree(requested_output)
+        except OSError as exc:
+            raise ExportError(f"清理旧输出目录失败 {exc} 请关闭占用进程后重试") from exc
         cleared = True
     if requested_zip_path.is_file():
         try:
@@ -758,16 +861,26 @@ def resolve_output_paths(
             cleared = True
         except OSError as exc:
             log(f"[!] 旧 ZIP 删除失败 将改用新文件名 {exc}")
-    # 清完还残留（删不掉）就编号，避免写到一半失败
     output_dir = requested_output
-    if output_dir.exists():
-        output_dir = numbered_directory(requested_output)
-        log(f"[!] 旧目录无法清理 改导出到 {output_dir}")
     zip_path = requested_zip_path
+    if output_dir.exists():
+        raise ExportError(f"旧输出目录仍存在 无法清理 {output_dir}")
     if zip_path.exists():
         zip_path = numbered_file(zip_path)
         log(f"[!] 旧 ZIP 无法清理 改保存为 {zip_path}")
     return output_dir, zip_path, cleared
+
+
+def write_output_marker(output_dir: Path, input_path: Path) -> None:
+    """写入输出目录标记，供下次 --overwrite 判断是否可以安全清理。"""
+    payload = {
+        "tool": "SFS-Pack-Tools",
+        "purpose": "export-output",
+        "source": str(input_path),
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (output_dir / OUTPUT_MARKER).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def export_prefabs(args: argparse.Namespace) -> None:
@@ -865,6 +978,7 @@ def export_prefabs(args: argparse.Namespace) -> None:
         inventory = validate_project(project_dir)
         write_export_manifest(project_dir, input_path, inventory)
         shutil.copytree(project_dir, output_dir)
+        write_output_marker(output_dir, input_path)
         # 确认 .asset（Pack Data 音频就在这些文件里）拷贝后一个不少
         src_assets = count_files(project_dir / "Assets", {".asset"})
         dst_assets = count_files(output_dir / "Assets", {".asset"})

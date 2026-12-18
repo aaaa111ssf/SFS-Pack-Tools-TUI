@@ -104,7 +104,7 @@ def _dll_classes(pack: Path, game_dir: str = "") -> tuple[set[str], dict[str, st
             data = json.loads(pack.read_text(encoding="utf-8-sig"))
             raw = data.get("CodeAssembly")
             if isinstance(raw, str) and raw:
-                for full in rn.assembly_type_names_blob(base64.b64decode(raw)):
+                for full in rn.assembly_type_names_blob(base64.b64decode(raw, validate=True)):
                     sources.setdefault(full.rsplit(".", 1)[-1], "包内 DLL")
         except Exception:
             pass
@@ -211,7 +211,7 @@ def inspect_pack(pack: Path, toolkit_root: str = "", game_dir: str = "") -> dict
     import UnityPy
     for key in platforms:
         try:
-            env = UnityPy.load(base64.b64decode(data[key]))
+            env = UnityPy.load(base64.b64decode(data[key], validate=True))
         except Exception as exc:
             issues.append(_issue("bundle_read", "error", f"{key} 解析失败：{exc}"))
             continue
@@ -372,7 +372,7 @@ def _toolkit_script_guids(toolkit_root: str) -> dict[str, str]:
 
 def _backup_root(target: Path) -> Path:
     """备份放工程外，免得被 Unity 当资源导入。"""
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex()
     cur = target.resolve()
     proj: Path | None = None
     for p in [cur] + list(cur.parents):
@@ -448,7 +448,7 @@ def fix_safe(target: Path, toolkit_root: str = "") -> tuple[list[str], list[str]
         raw = data.get(key)
         if not isinstance(raw, str) or not raw:
             continue
-        env = UnityPy.load(base64.b64decode(raw))
+        env = UnityPy.load(base64.b64decode(raw, validate=True))
         touched = 0
         for obj in env.objects:
             if obj.type.name != "MonoBehaviour":
@@ -577,7 +577,7 @@ def find_unknown_components(target: Path, toolkit_root: str = "", game_dir: str 
         if not isinstance(raw, str) or not raw:
             continue
         try:
-            env = UnityPy.load(base64.b64decode(raw))
+            env = UnityPy.load(base64.b64decode(raw, validate=True))
         except Exception:
             continue
         scripts = _script_class_map(env)
@@ -641,7 +641,7 @@ def _strip_pack(pack: Path, classes: list[str]) -> tuple[list[str], list[str]]:
         if not isinstance(raw, str) or not raw:
             continue
         try:
-            env = UnityPy.load(base64.b64decode(raw))
+            env = UnityPy.load(base64.b64decode(raw, validate=True))
         except Exception as exc:
             errors.append(f"{key} 解析失败：{exc}")
             continue

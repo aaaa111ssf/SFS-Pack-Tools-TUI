@@ -284,7 +284,9 @@ def iter_script_refs(text: str) -> list[ScriptRef]:
             rest_of_line = text[after:line_end if line_end >= 0 else len(text)].strip()
             if rest_of_line:
                 continue                            # 不是我们认识的形式，跳过
-            base_indent = len(text[:after]) - len(text[:after].rstrip(" ")) - 1
+            line_start = text.rfind("\n", 0, km.start()) + 1
+            prefix = text[line_start:km.start()]
+            base_indent = len(prefix) - len(prefix.lstrip(" \t"))
             style = "block"
             _end, fields = _parse_block_mapping(text, (line_end + 1) if line_end >= 0 else len(text),
                                                 max(base_indent, 0))

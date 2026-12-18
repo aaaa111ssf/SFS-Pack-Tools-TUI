@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -313,7 +314,7 @@ def collect_monoscript_classes(pack_path: Path, platforms: tuple[str, ...] = PRE
         if not isinstance(value, str):
             continue
         try:
-            raw = base64.b64decode(value, validate=False)
+            raw = base64.b64decode(value, validate=True)
         except (ValueError, UnicodeError):
             continue
         if not raw:
@@ -376,7 +377,7 @@ def collect_monoscript_assemblies(pack_path: Path, platforms: tuple[str, ...] = 
         if not isinstance(value, str) or not value:
             continue
         try:
-            raw = base64.b64decode(value, validate=False)
+            raw = base64.b64decode(value, validate=True)
         except (ValueError, UnicodeError):
             continue
         if not raw:
@@ -457,7 +458,7 @@ def collect_monoscript_pathids(pack_path: Path, platforms: tuple[str, ...] = PRE
         if not isinstance(value, str) or not value:
             continue
         try:
-            raw = base64.b64decode(value, validate=False)
+            raw = base64.b64decode(value, validate=True)
         except (ValueError, UnicodeError):
             continue
         if not raw:
@@ -608,7 +609,7 @@ def build_pack_prefab_script_map(
         if not isinstance(value, str) or not value:
             continue
         try:
-            raw = base64.b64decode(value, validate=False)
+            raw = base64.b64decode(value, validate=True)
         except (ValueError, UnicodeError):
             continue
         if not raw:
@@ -939,7 +940,7 @@ def extract_code_assembly(pack_path: Path, out_file: Path) -> Path | None:
     if not isinstance(raw, str) or not raw:
         return None
     try:
-        blob = base64.b64decode(raw, validate=False)
+        blob = base64.b64decode(raw, validate=True)
     except (ValueError, UnicodeError):
         return None
     if blob[:2] != b"MZ":
@@ -1057,7 +1058,7 @@ def scan_pack(pack_path: Path, toolkit_root=None, log=None) -> dict:
         value = data.get(key)
         if isinstance(value, str) and value:
             try:
-                size = len(base64.b64decode(value, validate=False))
+                size = len(base64.b64decode(value, validate=True))
             except (ValueError, UnicodeError):
                 size = len(value)
             platforms[key] = {"present": True, "bytes": size}
@@ -1074,7 +1075,7 @@ def scan_pack(pack_path: Path, toolkit_root=None, log=None) -> dict:
     raw_ca = data.get("CodeAssembly")
     if isinstance(raw_ca, str) and raw_ca:
         try:
-            blob = base64.b64decode(raw_ca, validate=False)
+            blob = base64.b64decode(raw_ca, validate=True)
         except (ValueError, UnicodeError):
             blob = b""
         ca["present"] = True
@@ -1255,6 +1256,18 @@ def _copy_tree(src: Path, dst: Path, fix_namespace: bool = False) -> int:
                 d.write_bytes(p.read_bytes())
             n += 1
     return n
+
+
+def _outside_assets_ref(base: Path, name: str) -> Path:
+    """参考目录别落在 Unity Assets 内，否则会被 Unity 编译。"""
+    cur = Path(base).resolve()
+    proj = None
+    for p in [cur] + list(cur.parents):
+        if p.name.lower() == "assets":
+            proj = p.parent   # 取最外层 Assets 的工程根
+    if proj is not None:
+        return proj.parent / f"{proj.name}_{name}"
+    return Path(base) / name
 
 
 def _find_mod_assembly_dll(assets: Path, extracted_dll):
@@ -1452,7 +1465,7 @@ def _find_mod_assembly_dlls(assets: Path, pack_path: Path) -> list[Path]:
         raw = data.get("CodeAssembly")
         if not isinstance(raw, str) or not raw.strip():
             return []
-        want = hashlib.sha256(base64.b64decode(raw)).digest()
+        want = hashlib.sha256(base64.b64decode(raw, validate=True)).digest()
     except Exception:
         return []
 
@@ -1738,15 +1751,19 @@ def restore_custom_scripts(
             shutil.rmtree(modcode_dir, ignore_errors=True)
             log(f"[自定义] 已清掉残留的 {MOD_CODE_DIRNAME} 源码目录（避免与 DLL 重复定义）")
         log(f"[自定义] 保留 mod 自有程序集 {mod_dll.name} (meta guid {mod_guid[:8]}…)")
+        try:
+            dll_sha = hashlib.sha256(mod_dll.read_bytes()).hexdigest()
+            log(f"[自定义] [!] 第三方托管 DLL 会放进 Assets/Plugins 并被 Unity 执行 sha256={dll_sha[:16]}… 仅对可信 .pack 使用")
+        except OSError:
+            pass
         log(f"[自定义] prefab 的自定义脚本引用已指向该 DLL → 导出工程可直接解析，无需挂接")
         # 反编译只作「要改脚本时」的参考，成败都不影响本次结果（也不进最终包）
-        src = decompile_assembly(dll, base.parent / f"{base.name}_Decompiled", log)
+        src = decompile_assembly(dll, _outside_assets_ref(base, f"{base.name}_Decompiled"), log)
         if src is not None:
             result["decompiled"] = str(src)
-            ref = base / "ModCode_Reference"
+            ref = _outside_assets_ref(base, "ModCode_Reference")
             copied = _copy_tree(src, ref, fix_namespace=True)
-            log(f"[自定义] 反编译源码另存为 {ref.name}/ ({copied} 文件) 供阅读 / 改后重编译"
-                f"已把 file-scoped namespace 转成 Unity C# 9 兼容写法")
+            log(f"[自定义] 反编译源码另存为 {ref} ({copied} 文件)，已转 Unity C# 9 兼容写法")
         return result
 
     # 情形2（兜底 = 方案 A）：dll 没能识别成插件，退回反编译源码接回工程。
@@ -1760,7 +1777,7 @@ def restore_custom_scripts(
             log(f"[自定义] 改走源码路线 已撤回落位的 dll {plugin_path.name}")
         except OSError:
             pass
-    src = decompile_assembly(dll, base.parent / f"{base.name}_Decompiled", log)
+    src = decompile_assembly(dll, _outside_assets_ref(base, f"{base.name}_Decompiled"), log)
     if src is None:
         result["reason"] = "decompile_unavailable"
         log(f"[自定义] [!] 已把 DLL 放在 {dll} 可用 ILSpy 或 dnSpy 手动反编译")
@@ -1927,6 +1944,7 @@ def align_scripts_to_toolkit(
     #    只删 GUID 与 Toolkit 不一致的（真正的 stub），重复运行时不会误删刚拷入的副本。
     #    扫描整个 Assets：AssetRipper 的 stub 也可能落在 Assets/MonoScript 等目录。
     removed_stub = 0
+    stub_debug: list[dict] = []
     if assets.is_dir():
         for meta in sorted(assets.rglob("*.cs.meta")):
             m = re.search(r"^guid:\s*([0-9a-fA-F]+)", meta.read_text(encoding="utf-8", errors="ignore"), re.MULTILINE)
@@ -1935,7 +1953,11 @@ def align_scripts_to_toolkit(
             g = m.group(1).lower()
             clazz = class_name_of_file(meta.with_suffix("").with_suffix(".cs"))
             if clazz in toolkit_map and g != toolkit_map[clazz]:
+                # 删之前先记下这个 stub 的 GUID 对应哪个类，后面重写 prefab 要用
+                guid_to_class.setdefault(g, clazz)
                 cs = meta.with_suffix("").with_suffix(".cs")
+                stub_debug.append({"guid": g, "file": cs.name, "class": clazz,
+                                   "hit": clazz in toolkit_map, "tk_guid": toolkit_map.get(clazz, "")})
                 try:
                     meta.unlink()
                     if cs.exists():
@@ -1943,13 +1965,40 @@ def align_scripts_to_toolkit(
                     removed_stub += 1
                 except OSError:
                     pass
+    if stub_debug and os.environ.get("SFS_DEBUG_STUBS"):
+        try:
+            (Path(project_dir) / "_stub_debug.json").write_text(
+                json.dumps(stub_debug, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
     log(f"[免挂] 已删除 {removed_stub} 个将被替换的 AssetRipper stub 脚本")
 
     # 2) 整拷 Assets/Scripts，连基类/枚举/接口一起补齐 → 消 CS0246
     #    Toolkit 若混有 AssetRipper stub(同名类已有真脚本)则跳过，否则会把重复定义带给导出工程
     imported = 0
     skipped_stub_source = 0
-    if toolkit_scripts.is_dir():
+    # 导出目录就在宿主 Assets 内时，宿主脚本已经在编译范围里，再拷一份必然 CS0101
+    inside_toolkit = False
+    try:
+        project_dir.resolve().relative_to((toolkit_root / "Assets").resolve())
+        inside_toolkit = True
+    except (ValueError, OSError):
+        pass
+    if inside_toolkit:
+        log("[免挂] 导出目录在 Toolkit 的 Assets 内，直接复用宿主 Assets/Scripts，跳过整拷")
+        # 清掉上次导出残留的同名副本，ModCode 等自定义源码保留
+        if target_scripts.is_dir() and toolkit_scripts.is_dir():
+            host_names = {p.relative_to(toolkit_scripts).as_posix()
+                          for p in toolkit_scripts.rglob("*.cs")}
+            removed_copy = 0
+            for cs in list(target_scripts.rglob("*.cs")):
+                if cs.relative_to(target_scripts).as_posix() in host_names:
+                    cs.unlink(missing_ok=True)
+                    Path(str(cs) + ".meta").unlink(missing_ok=True)
+                    removed_copy += 1
+            if removed_copy:
+                log(f"[免挂] 已清掉导出目录内 {removed_copy} 个与宿主同名的脚本副本")
+    elif toolkit_scripts.is_dir():
         skip_stub = stub_conflicts(toolkit_scripts)
         for cs in toolkit_scripts.rglob("*.cs"):
             if cs in skip_stub:
@@ -1965,7 +2014,8 @@ def align_scripts_to_toolkit(
                 Path(str(dest) + ".meta").write_bytes(meta.read_bytes())
     else:
         log(f"[免挂] [!] 未找到 Toolkit 脚本目录 跳过导入 {toolkit_scripts}")
-    log(f"[免挂] 已整拷 {imported} 个 Toolkit 脚本(含 .meta)")
+    if not inside_toolkit:
+        log(f"[免挂] 已整拷 {imported} 个 Toolkit 脚本(含 .meta)")
     if skipped_stub_source:
         log(f"[免挂] 已跳过 {skipped_stub_source} 个 Toolkit 自带的 AssetRipper stub"
             f"这份 Toolkit 被 AssetRipper 处理过 建议清理后重试")
@@ -1994,7 +2044,8 @@ def align_scripts_to_toolkit(
 
     # 3) 重写目标表。target_scripts 已是脚本目录，只能调 scan_script_meta；
     #    用 build_toolkit_guid_map 会再拼一层 Assets/Scripts，返回空表。
-    imported_toolkit_guid = scan_script_meta(target_scripts)
+    # 导出目录在宿主 Assets 内时，目标脚本表就是宿主自己的 Assets/Scripts
+    imported_toolkit_guid = scan_script_meta(toolkit_scripts if inside_toolkit else target_scripts)
     if not imported_toolkit_guid:
         report["error"] = "Toolkit 脚本已拷贝 但未能读出任何 .cs.meta GUID"
         return report
@@ -2078,6 +2129,9 @@ def align_scripts_to_toolkit(
                 continue
             if m:
                 known_guids.add(m.group(1).lower())
+    # 导出目录在宿主 Assets 内时，脚本 GUID 在宿主 Assets/Scripts 里，必须一并算已知
+    if inside_toolkit:
+        known_guids.update(str(g).lower() for g in imported_toolkit_guid.values())
     unresolved_guids: dict[str, dict[str, object]] = {}
     for f in files:
         try:
@@ -2193,8 +2247,8 @@ def write_unresolved_report(out_path: Path, unresolved_guids: dict[str, dict[str
         "",
         "- 导出时优先复用 Toolkit 里同名脚本的 GUID；已知的旧版脚本 GUID 会自动重定向。",
         "- 反编译源码只供阅读和二次开发，不会自动挂到 prefab/asset 上。",
-        "- 参考源码的真实落点看导出日志里的 `反编译源码另存为 ...` 一行。",
-        "- 若落点仍在 `Assets` 内，Unity 会编译这些源码；它们与同名 dll 重复定义时要删掉该目录。",
+        "- 参考源码会自动放到 Unity 工程外（导出目录在 `Assets` 内时），不会多出可编译的 .cs。",
+        "- 真实路径以导出日志里的 `反编译源码另存为 ...` 一行为准。",
         "",
     ]
     p.write_text("\n".join(lines), encoding="utf-8")
@@ -2660,7 +2714,9 @@ def fix_stub_shaders(
         "stubs": 0,
         "fixed": 0,
         "refs": 0,
+        "ref_files": 0,
         "deleted": 0,
+        "errors": [],
         "unmatched": [],
         "map": {},  # 空壳 guid -> Toolkit 真 guid
     }
@@ -2746,6 +2802,22 @@ def fix_stub_shaders(
             result["refs"] += 1
             return mm.group(1) + new + mm.group(3)
 
+        def backup_ref(path: Path) -> None:
+            """改写引用文件前先按相对路径备份原文件和 .meta。"""
+            if not backup_dir or not path.is_file():
+                return
+            try:
+                rel = path.relative_to(project_assets)
+            except ValueError:
+                rel = Path(path.name)
+            dst = backup_dir / "refs" / rel
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not dst.exists():
+                    shutil.copy2(path, dst)
+            except OSError:
+                pass
+
         for pattern in ("*.mat", "*.prefab", "*.asset", "*.unity"):
             for f in project_assets.rglob(pattern):
                 try:
@@ -2756,7 +2828,14 @@ def fix_stub_shaders(
                     continue
                 new_text = SHADER_REF_RE.sub(repl, text)
                 if new_text != text:
-                    f.write_text(new_text, encoding="utf-8")
+                    backup_ref(f)
+                    backup_ref(Path(str(f) + ".meta"))
+                    try:
+                        f.write_text(new_text, encoding="utf-8")
+                        result["ref_files"] += 1
+                    except OSError as exc:
+                        result["errors"].append(f"{f}: {exc}")
+                        continue
                     # 顺手把内部 m_Name 改成与文件名一致，消掉 Odin 的
                     # "main object name should match the asset filename" 警告
                     if f.suffix.lower() in (".mat", ".asset", ".prefab"):
@@ -2784,8 +2863,8 @@ def fix_stub_shaders(
                     if p.is_file():
                         p.unlink()
                         result["deleted"] += 1
-                except OSError:
-                    pass
+                except OSError as exc:
+                    result["errors"].append(f"{p}: {exc}")
     else:
         # 3b) 就地换成真着色器源码，保留文件名与 GUID
         for name, shader, guid, hit in stubs:
@@ -2793,14 +2872,17 @@ def fix_stub_shaders(
             try:
                 shader.write_bytes(src.read_bytes())
                 result["fixed"] += 1
-            except OSError:
+            except OSError as exc:
+                result["errors"].append(f"{shader}: {exc}")
                 continue
 
-    result["fixed"] = result["fixed"] or len(stubs)
-    extra = ""
     if mode == "remap":
-        extra = " 重写材质引用 {} 处 删除空壳文件 {} 个".format(result["refs"], result["deleted"])
-    log("[着色器] 空壳 {} 个 已换成 Toolkit 真着色器 {} 个{}".format(result["stubs"], len(stubs), extra))
+        log(f"[着色器] 空壳 {result['stubs']} 个 重写引用 {result['ref_files']} 个文件/{result['refs']} 处 删除 {result['deleted']} 个 失败 {len(result['errors'])}")
+    else:
+        log(f"[着色器] 空壳 {result['stubs']} 个 已换成真着色器 {result['fixed']} 个 失败 {len(result['errors'])}")
+    if result["errors"]:
+        for item in result["errors"][:5]:
+            log(f"[着色器] [!] {item}")
     if result["unmatched"]:
         log(f"[着色器] [!] Toolkit 里找不到同名真着色器 {sorted(set(result['unmatched']))}")
     return result
@@ -2884,7 +2966,7 @@ def repair_toolkit_shaders(toolkit_root: Path, log=None, backup: bool = True) ->
     toolkit_root = Path(toolkit_root)
     backup_dir = None
     if backup:
-        backup_dir = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_stubshaders")
+        backup_dir = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex() + "_stubshaders")
     rep = fix_stub_shaders(
         toolkit_root / "Assets", toolkit_root, log=log, mode="remap", backup_dir=backup_dir
     )
@@ -3238,7 +3320,7 @@ def _read_pack_metadata(pack_file: Path) -> dict | None:
         if not isinstance(payload, str) or not payload.strip():
             continue
         try:
-            env = load_env_cached(pack_file, key, base64.b64decode(payload))
+            env = load_env_cached(pack_file, key, base64.b64decode(payload, validate=True))
         except Exception:
             continue
         for obj in env.objects:
@@ -3394,7 +3476,7 @@ def generate_pack_data(
         log("[PackData] 原包里没读到 PackData 元数据 跳过生成（可在 Unity 手动建）")
         return rep
 
-    backup_root = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_" + mod_name + "_packdata")
+    backup_root = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex() + "_" + mod_name + "_packdata")
 
     def backup_file(p: Path) -> None:
         # 只有直接改 Toolkit 时才需要备份；写进合并包的是新目录，无旧文件可覆盖
@@ -3533,7 +3615,7 @@ def generate_pack_data(
             out_dir = toolkit_root / "_PackToolCodeAssembly"
             out_dir.mkdir(parents=True, exist_ok=True)
             dll = out_dir / (mod_name + "_CodeAssembly.dll")
-            dll.write_bytes(base64.b64decode(ca))
+            dll.write_bytes(base64.b64decode(ca, validate=True))
             rep["dll"] = str(dll)
             log("[PackData] 原包带自定义脚本 已导出 {path}（放在 Assets 之外，不会被 Unity 当插件导入）"
                 .format(path=str(dll)))
@@ -4058,7 +4140,7 @@ def repair_toolkit_dangling_refs(
     # 6) 孤儿 GUID 写清单
     manifest = ""
     if unresolved:
-        backup_dir = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_dangling")
+        backup_dir = toolkit_root / "_PackToolBackup" / (time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(4).hex() + "_dangling")
         try:
             backup_dir.mkdir(parents=True, exist_ok=True)
             manifest = str(backup_dir / "dangling_manifest.txt")

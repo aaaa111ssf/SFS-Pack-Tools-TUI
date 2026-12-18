@@ -178,8 +178,8 @@ def cmd_translate(args) -> int:
 def cmd_strip(args) -> int:
     """剥离到指定平台，减小包体。"""
     keys = parse_platforms(args.platforms)
-    logic.strip_pack(args.pack, args.output, keys, make_translate(args.lang), log)
-    return 0
+    ok = logic.strip_pack(args.pack, args.output, keys, make_translate(args.lang), log)
+    return 0 if ok else 1
 
 
 def cmd_dedupe(args) -> int:
